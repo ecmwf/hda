@@ -21,10 +21,9 @@ jobs:
       - uses: astral-sh/ruff-action@v3
         with:
           args: check
-      # Formatting check will be enabled once the codebase is formatted:
-      # - uses: astral-sh/ruff-action@v3
-      #   with:
-      #     args: format --check
+      - uses: astral-sh/ruff-action@v3
+        with:
+          args: format --check
 
   checks:
     strategy:

@@ -20,7 +20,7 @@ def bytes_to_string(n: int) -> str:
     while n >= 1024:
         n /= 1024.0
         i += 1
-    return "%g%s" % (int(n * 10 + 0.5) / 10.0, u[i])
+    return f"{int(n * 10 + 0.5) / 10.0:g}{u[i]}"
 
 
 def build_quota_warn_message(response: requests.Response, threshold: float = 0.8) -> str | None:

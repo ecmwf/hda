@@ -53,7 +53,7 @@ class Page:
     def has_next(self) -> bool:
         return any(link["rel"] == "next" for link in self._links)
 
-    def next_page(self) -> "Page":
+    def next_page(self) -> Page:
         next_url = next(link["href"] for link in self._links if link["rel"] == "next")
         response = self._client.get(next_url)
         return Page(response, self._client, self._items_key)

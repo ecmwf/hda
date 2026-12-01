@@ -91,6 +91,29 @@ def test_mixed_config():
     assert c.config.password == "TP"
 
 
+def test_config_reads_environment_at_call_time(monkeypatch, tmp_path):
+    # Env vars set after `import hda` must be honoured.
+    monkeypatch.setenv("HDA_RC", str(tmp_path / "missing-hdarc"))
+    monkeypatch.setenv("HDA_URL", "https://example.invalid")
+    monkeypatch.setenv("HDA_USER", "ENVUSER")
+    monkeypatch.setenv("HDA_PASSWORD", "ENVPASSWORD")
+
+    config = Configuration()
+    assert config.url == "https://example.invalid"
+    assert config.user == "ENVUSER"
+    assert config.password == "ENVPASSWORD"
+
+
+def test_config_explicit_none_ignores_environment(monkeypatch):
+    # Passing None explicitly falls back to the config file, not the environment.
+    monkeypatch.setenv("HDA_USER", "ENVUSER")
+    monkeypatch.setenv("HDA_PASSWORD", "ENVPASSWORD")
+
+    config = Configuration(user=None, password=None, path=CUSTOM_HDRRC)
+    assert config.user == "TESTUSER"
+    assert config.password == "TESTPASSWORD"
+
+
 @pytest.mark.skipif(NO_HDARC, reason="No access to HDA")
 def test_search_results_slicing():
     r = [
@@ -216,7 +239,9 @@ def test_quota_reached(monkeypatch, fresh_hda_api):
         "X-Quota-Reset": "1700000000",
     }
 
-    config = Configuration(user="TU", password="TP")
+    # Use the reloaded module's Configuration: classes from before the reload
+    # hold stale module-level objects (e.g. the environment sentinel).
+    config = fresh_hda_api.Configuration(user="TU", password="TP")
     client = fresh_hda_api.Client(config=config)
 
     mock_session = MagicMock()

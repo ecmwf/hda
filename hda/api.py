@@ -16,8 +16,6 @@
 # granted to it by virtue of its status as an intergovernmental organisation nor
 # does it submit to any jurisdiction.
 
-from __future__ import absolute_import, division, print_function, unicode_literals
-
 import concurrent.futures
 import io
 import json
@@ -27,7 +25,7 @@ import time
 import warnings
 from enum import Enum
 from itertools import cycle
-from typing import Any, Optional
+from typing import Any
 from urllib.parse import urljoin
 
 try:
@@ -111,10 +109,10 @@ def get_content_size(response: requests.Response, initial_size: int) -> int:
 
 
 def init_s3_client(
-    s3_bucket: Optional[str],
-    s3_endpoint: Optional[str],
-    s3_access_key_id: Optional[str] = None,
-    s3_secret_access_key: Optional[str] = None,
+    s3_bucket: str | None,
+    s3_endpoint: str | None,
+    s3_access_key_id: str | None = None,
+    s3_secret_access_key: str | None = None,
     s3_verify_ssl=True,
 ) -> Any:
     """Initialize S3 client.
@@ -147,7 +145,7 @@ def init_s3_client(
 
         return client
     except (BotoCoreError, NoCredentialsError) as e:
-        raise S3InitializeError(f"S3 initialization error: {e}")
+        raise S3InitializeError(f"S3 initialization error: {e}") from e
 
 
 def complete_s3_upload(
@@ -167,13 +165,13 @@ def complete_s3_upload(
         )
         logger.info("S3 MultiPart Upload for %s completed.", s3_key)
     except Exception as e:
-        logger.error(f"Failed to complete S3 MultiPart Upload for {s3_key}. Aborting.")
+        logger.error("Failed to complete S3 MultiPart Upload for %s. Aborting.", s3_key)
         s3_client.abort_multipart_upload(
             Bucket=s3_bucket,
             Key=s3_key,
             UploadId=upload_id,
         )
-        raise RuntimeError(f"S3 MultiPart Upload completion failed: {e}")
+        raise RuntimeError(f"S3 MultiPart Upload completion failed: {e}") from e
 
 
 class HDAError(Exception):
@@ -351,10 +349,7 @@ class SearchResults:
         return sum_
 
     def __repr__(self):
-        return "SearchResults[items=%s,volume=%s]" % (
-            len(self),
-            bytes_to_string(self.volume),
-        )
+        return f"SearchResults[items={len(self)},volume={bytes_to_string(self.volume)}]"
 
     def __len__(self):
         return len(self.results)
@@ -365,10 +360,7 @@ class SearchResults:
             # since slicing is more permissive
             self.results[index]
 
-            if index != -1:
-                index = slice(index, index + 1, None)
-            else:
-                index = slice(index, None, None)
+            index = slice(index, index + 1, None) if index != -1 else slice(index, None, None)
 
         instance = self.__class__(
             client=self.client,
@@ -389,7 +381,6 @@ class SearchResults:
         s3_secret_access_key=None,
         s3_verify_ssl=True,
     ):
-
         self.client.accept_tac(self.dataset)
 
         download_id = self._get_download_id(result)
@@ -415,7 +406,7 @@ class SearchResults:
         }
         return DataOrderRequest(self.client).run(query)
 
-    def get_download_urls(self, limit: Optional[int] = None):
+    def get_download_urls(self, limit: int | None = None):
         """Utility function to return the list of final download URLs.
         Useful in the context of the Serverless Functions service.
         If the list of results is long, it might take a long time.
@@ -426,10 +417,7 @@ class SearchResults:
             download_id = self._get_download_id(result)
             return self.client.full_url(*[f"dataaccess/download/{download_id}"])
 
-        if limit is not None:
-            results = self.results[:limit]
-        else:
-            results = self.results
+        results = self.results[:limit] if limit is not None else self.results
 
         return [build_url(r) for r in results]
 
@@ -471,9 +459,21 @@ class SearchResults:
             for future in concurrent.futures.as_completed(tasks):
                 try:
                     result = future.result()
-                    logger.info(f"Successfully downloaded: {result}")
+                    logger.info("Successfully downloaded: %s", result)
                 except Exception:
                     logger.exception("Download task failed")
+
+
+class _FromEnv(Enum):
+    """Sentinel: take the value from the corresponding environment variable."""
+
+    TOKEN = 0
+
+    def __repr__(self) -> str:
+        return "<from environment>"
+
+
+_FROM_ENV = _FromEnv.TOKEN
 
 
 class Configuration:
@@ -501,20 +501,29 @@ class Configuration:
 
     def __init__(
         self,
-        url=os.environ.get("HDA_URL"),
-        user=os.environ.get("HDA_USER"),
-        password=os.environ.get("HDA_PASSWORD"),
-        verify=True,
-        path=None,
+        url: str | None | _FromEnv = _FROM_ENV,
+        user: str | None | _FromEnv = _FROM_ENV,
+        password: str | None | _FromEnv = _FROM_ENV,
+        verify: bool = True,
+        path: str | None = None,
     ):
-        credentials = {"user": None, "password": None}
+        # Environment variables are read at call time (not at import time).
+        # Passing None explicitly still means "do not use the environment".
+        if url is _FROM_ENV:
+            url = os.environ.get("HDA_URL")
+        if user is _FROM_ENV:
+            user = os.environ.get("HDA_USER")
+        if password is _FROM_ENV:
+            password = os.environ.get("HDA_PASSWORD")
+
+        credentials: dict[str, str | None] = {"user": None, "password": None}
 
         dotrc = path or os.environ.get("HDA_RC", os.path.expanduser("~/.hdarc"))
 
         if os.path.isfile(dotrc):
             config = read_config(dotrc)
 
-            for key in credentials.keys():
+            for key in credentials:
                 if config.get(key):
                     credentials[key] = config.get(key)
 
@@ -594,7 +603,7 @@ class Client:
         if url_parts[-2] != "api" and url_parts[-1] != "v1":
             base_url = urljoin(self.config.url, "api/v1")
 
-        full = "/".join([str(x) for x in [base_url] + list(args)])
+        full = "/".join(str(x) for x in (base_url, *args))
         return full
 
     @property
@@ -674,7 +683,7 @@ class Client:
         result = self.dataset(dataset_id)
         tacs = result["terms"]
         for tac in tacs:
-            logger.debug(f"Accepting {tac}")
+            logger.debug("Accepting %s", tac)
             url = f"termsaccepted/{tac}"
             self.put({"accepted": True}, url)
 
@@ -728,7 +737,7 @@ class Client:
                     ]:
                         msg = build_quota_warn_message(r, 0.0)
                         if msg is not None:
-                            warnings.warn(msg)
+                            warnings.warn(msg, stacklevel=2)
                         return r
 
                     if r.status_code == requests.codes.forbidden:
@@ -912,27 +921,29 @@ class Client:
         self,
         response: requests.Response,
         outfile: str,
-        content_size: Optional[int],
+        content_size: int | None,
     ) -> int:
         """Streams the response content to a local file."""
         downloaded_in_session = 0
 
-        with tqdm(
-            total=content_size,
-            unit_scale=True,
-            unit_divisor=1024,
-            unit="B",
-            disable=not self.progress,
-            leave=False,
-            position=next(self._tqdm_position),
-        ) as pbar:
-            with open(outfile, "wb") as f:
-                for chunk in response.iter_content(chunk_size=1024):
-                    if chunk:
-                        f.write(chunk)
-                        chunk_len = len(chunk)
-                        downloaded_in_session += chunk_len
-                        pbar.update(chunk_len)
+        with (
+            tqdm(
+                total=content_size,
+                unit_scale=True,
+                unit_divisor=1024,
+                unit="B",
+                disable=not self.progress,
+                leave=False,
+                position=next(self._tqdm_position),
+            ) as pbar,
+            open(outfile, "wb") as f,
+        ):
+            for chunk in response.iter_content(chunk_size=1024):
+                if chunk:
+                    f.write(chunk)
+                    chunk_len = len(chunk)
+                    downloaded_in_session += chunk_len
+                    pbar.update(chunk_len)
 
         return downloaded_in_session
 
@@ -942,7 +953,7 @@ class Client:
         s3_client: Any,
         s3_bucket: str,
         s3_key: str,
-        content_size: Optional[int],
+        content_size: int | None,
     ) -> int:
         """
         Streams the response content directly to S3 using MultiPart Upload (MPU).
@@ -958,9 +969,9 @@ class Client:
                 Key=s3_key,
             )
             upload_id = response["UploadId"]
-            logger.debug(f"Initiated S3 MultiPart Upload with ID: {upload_id}")
+            logger.debug("Initiated S3 MultiPart Upload with ID: %s", upload_id)
         except Exception as e:
-            raise S3InitializeError(f"S3 MultiPart Upload initiation failed: {e}")
+            raise S3InitializeError(f"S3 MultiPart Upload initiation failed: {e}") from e
 
         with tqdm(
             total=content_size,
@@ -1027,35 +1038,37 @@ class Client:
 
             except Exception as e:
                 # Abort on any failure to prevent orphaned parts
-                logger.error(f"Error during S3 stream. Aborting MPU: {upload_id}")
+                logger.error("Error during S3 stream. Aborting MPU: %s", upload_id)
                 s3_client.abort_multipart_upload(
                     Bucket=s3_bucket,
                     Key=s3_key,
                     UploadId=upload_id,
                 )
-                raise RuntimeError(f"S3 stream failed: {e}")
+                raise RuntimeError(f"S3 stream failed: {e}") from e
 
         return downloaded_in_session
 
     def _finalize_download(
         self,
         total_downloaded: int,
-        content_size: Optional[int],
+        content_size: int | None,
         start_time: float,
     ) -> None:
         """Performs final size checks and logs the download rate."""
         content_size = 0 if content_size is None else content_size
         if total_downloaded > content_size:
             logger.warning(
-                "Oops, downloaded %s byte(s), was supposed to be %s (extra %s)"
-                % (total_downloaded, content_size, total_downloaded - content_size),
+                "Oops, downloaded %s byte(s), was supposed to be %s (extra %s)",
+                total_downloaded,
+                content_size,
+                total_downloaded - content_size,
             )
 
         elapsed = time.time() - start_time
         if elapsed:
             # Use content_size for rate calculation if available, otherwise total_downloaded
             rate_size = content_size if content_size is not None else total_downloaded
-            logger.info(f"Download rate {bytes_to_string(int(rate_size / elapsed))}/s")
+            logger.info("Download rate %s/s", bytes_to_string(int(rate_size / elapsed)))
 
     def stream(
         self,
@@ -1064,11 +1077,11 @@ class Client:
         download_dir: str = ".",
         *,
         to_s3: bool = False,
-        s3_bucket: Optional[str] = None,
+        s3_bucket: str | None = None,
         s3_key_prefix: str = "",
-        s3_endpoint: Optional[str] = None,
-        s3_access_key_id: Optional[str] = None,
-        s3_secret_access_key: Optional[str] = None,
+        s3_endpoint: str | None = None,
+        s3_access_key_id: str | None = None,
+        s3_secret_access_key: str | None = None,
         s3_verify_ssl=True,
     ):
         """Streams the given URL into the specified download directory or S3 bucket.
