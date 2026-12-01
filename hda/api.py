@@ -713,11 +713,14 @@ class Client:
         def wrapped(*args, **kwargs):
             tries = 0
             sleep_delay = 10.0
+            token_renewed = False
+            last_error = None
             while tries < self.retry_max:
                 try:
                     r = call(*args, **kwargs)
                 except requests.exceptions.ConnectionError as e:
                     r = None
+                    last_error = e
                     logger.warning(
                         "Recovering from connection error [%s], attempt %s of %s",
                         e,
@@ -743,10 +746,14 @@ class Client:
                     if r.status_code == requests.codes.forbidden:
                         # If the request is forbidden, either the token is expired or
                         # the credentials are invalid.
-                        # In both cases, we give just another single try.
-                        tries = self.retry_max
+                        # In both cases, we give just another single try with a new token.
+                        if token_renewed:
+                            return r
+                        token_renewed = True
                         logger.debug("Trying to renew the token")
                         self._invalidate_token()
+                        self._attach_auth()
+                        continue
                     elif r.status_code == requests.codes.too_many_requests:
                         msg = build_quota_hit_message(r)
                         logger.warning(msg)
@@ -762,11 +769,15 @@ class Client:
 
                 tries += 1
 
-                logger.warning("Retrying in %s seconds", self.sleep_max)
+                logger.warning("Retrying in %s seconds", sleep_delay)
                 time.sleep(sleep_delay)
                 sleep_delay *= 1.5
                 if sleep_delay > self.sleep_max:
                     sleep_delay = self.sleep_max
+
+            if r is None and last_error is not None:
+                # Every attempt failed to connect: surface the error rather than None
+                raise last_error
 
             return r
 
@@ -964,11 +975,11 @@ class Client:
         current_part_buffer = io.BytesIO()
         # Initiate multipart upload
         try:
-            response = s3_client.create_multipart_upload(
+            mpu = s3_client.create_multipart_upload(
                 Bucket=s3_bucket,
                 Key=s3_key,
             )
-            upload_id = response["UploadId"]
+            upload_id = mpu["UploadId"]
             logger.debug("Initiated S3 MultiPart Upload with ID: %s", upload_id)
         except Exception as e:
             raise S3InitializeError(f"S3 MultiPart Upload initiation failed: {e}") from e
@@ -1127,6 +1138,7 @@ class Client:
 
         start_time = time.time()
         total_downloaded = 0
+        response = None
 
         try:
             response = self.robust(self.session.get)(
@@ -1170,7 +1182,8 @@ class Client:
         ):
             logger.exception("Download interrupted")
         finally:
-            response.close()
+            if response is not None:
+                response.close()
 
         self._finalize_download(total_downloaded, content_size, start_time)
 

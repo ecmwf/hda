@@ -42,7 +42,7 @@ Issues = "https://github.com/ecmwf/hda/issues"
 Changelog = "https://hda.readthedocs.io/en/latest/changelog.html"
 
 [dependency-groups]
-test = ["pytest>=8", "pytest-cov>=5"]
+test = ["pytest>=8", "pytest-cov>=5", "responses>=0.25"]
 lint = ["ruff>=0.8", "mypy>=1.13", "types-requests"]
 docs = ["sphinx>=7"]
 dev = [
@@ -64,6 +64,15 @@ testpaths = ["tests"]
 filterwarnings = [
     "ignore::urllib3.exceptions.InsecureRequestWarning",
 ]
+
+[tool.coverage.run]
+source = ["hda"]
+branch = true
+
+[tool.coverage.report]
+show_missing = true
+skip_covered = true
+fail_under = 80
 
 [tool.ruff]
 line-length = 120
