@@ -18,13 +18,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: pip install black flake8 isort
-      - run: black --version
-      - run: isort --version
-      - run: flake8 --version
-      - run: isort --check .
-      # - run: black --check .
-      - run: flake8 .
+      - uses: astral-sh/ruff-action@v3
+        with:
+          args: check
+      # Formatting check will be enabled once the codebase is formatted:
+      # - uses: astral-sh/ruff-action@v3
+      #   with:
+      #     args: format --check
 
   checks:
     strategy:
@@ -68,12 +68,12 @@ jobs:
     - name: Set up Python
       uses: actions/setup-python@v2
       with:
-        python-version: '3.10'
+        python-version: '3.12'
 
     - name: Check that tag version matches code version
       run: |
           tag=${GITHUB_REF#refs/tags/}
-          version=$(python setup.py --version)
+          version=$(python -c "import tomllib; print(tomllib.load(open('pyproject.toml', 'rb'))['project']['version'])")
           echo 'tag='$tag
           echo "version file="$version
           test "$tag" == "$version"

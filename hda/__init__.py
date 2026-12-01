@@ -19,9 +19,15 @@
 from __future__ import absolute_import, division, print_function, unicode_literals
 
 import logging
+from importlib.metadata import PackageNotFoundError, version
 from logging import NullHandler
 
 from . import api
+
+try:
+    __version__ = version("hda")
+except PackageNotFoundError:  # running from a source checkout without installing
+    __version__ = "unknown"
 
 logging.getLogger(__name__).addHandler(NullHandler())
 
