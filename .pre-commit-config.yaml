@@ -1,5 +1,8 @@
 # See https://pre-commit.com for more information
 # Run `pre-commit autoupdate` to bump hook versions.
+
+exclude: ^\.github/workflows/publish_conda\.yml$
+
 repos:
   - repo: https://github.com/pre-commit/pre-commit-hooks
     rev: v5.0.0
