@@ -48,7 +48,11 @@ class TestQuotaWarnMessage:
 
     @pytest.mark.parametrize(
         "headers",
-        [{}, {"X-Quota-Limit": "abc", "X-Quota-Remaining": "1"}],
+        [
+            {},
+            {"X-Quota-Limit": "abc", "X-Quota-Remaining": "1"},
+            {"X-Quota-Limit": "0", "X-Quota-Remaining": "0"},
+        ],
     )
     def test_missing_or_invalid_headers(self, headers):
         assert build_quota_warn_message(_response(headers)) is None

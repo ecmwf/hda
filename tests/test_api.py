@@ -554,6 +554,16 @@ class TestStream:
             MultipartUpload={"Parts": [{"PartNumber": 1, "ETag": "etag-1"}]},
         )
 
+    def test_to_s3_key_uses_forward_slashes_on_windows(self, client, mocked, s3, monkeypatch):
+        import ntpath
+
+        monkeypatch.setattr(api.os, "path", ntpath)  # behave like Windows
+        _mock_download(mocked, body=b"abc")
+
+        uri = client.stream("D1", 3, to_s3=True, s3_bucket="bkt", s3_key_prefix="a/b")
+
+        assert uri == "s3://bkt/a/b/product.zip"
+
     def test_to_s3_multiple_parts(self, client, mocked, s3, monkeypatch):
         monkeypatch.setattr(api, "S3_MIN_PART_SIZE", 4)
         body = b"x" * (3 * 1024 * 1024 + 5)  # streamed in 1 MiB chunks -> 4 parts
