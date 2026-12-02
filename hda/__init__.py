@@ -21,6 +21,7 @@ from importlib.metadata import PackageNotFoundError, version
 from logging import NullHandler
 
 from .api import Client, Configuration
+from .credentials import login
 
 try:
     __version__ = version("hda")
@@ -29,4 +30,4 @@ except PackageNotFoundError:  # running from a source checkout without installin
 
 logging.getLogger(__name__).addHandler(NullHandler())
 
-__all__ = ["Client", "Configuration", "__version__"]
+__all__ = ["Client", "Configuration", "__version__", "login"]

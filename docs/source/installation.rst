@@ -5,7 +5,19 @@ Get your credentials
 --------------------
 
 1. If you don't have a WEkEO account, please self register through the WEkEO `registration form <https://data.wekeo.copernicus.eu/register/>`_, then proceed to the step below. Alternatively, you can use your EUMETSAT or CMEMS credentials.
-2. Copy the code below in the file `$HOME/.hdarc` in your Unix/Linux environment. Adapt the following template with your credentials:
+2. Store your credentials in the file `$HOME/.hdarc`. The simplest way is to let the client do it: run the code
+   below in a terminal or a notebook, enter your username and password, and they will be checked and saved for you.
+
+    .. code-block:: python
+
+        import hda
+
+        hda.login()
+
+   The same happens automatically the first time you create a :class:`hda.api.Client` without any credentials,
+   if you are working in a terminal or a notebook.
+
+   Alternatively, create the file yourself from the following template:
 
     .. code-block:: ini
 

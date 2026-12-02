@@ -22,6 +22,7 @@ import json
 import logging
 import os
 import posixpath
+import re
 import time
 import warnings
 from enum import Enum
@@ -57,6 +58,7 @@ S3_MIN_PART_SIZE = 10 * 1024 * 1024  # 10 MB minimum part size for S3 MPU
 # WEkEO authentication includes multiple federated accounts.
 # None is the WEkEO account itself (no "origin" in the token request).
 TOKEN_ORIGINS = (None, "eumetsat", "cmems")
+ORIGIN_NAMES = {None: "WEkEO", "eumetsat": "EUMETSAT", "cmems": "CMEMS"}
 
 logger = logging.getLogger(__name__)
 
@@ -94,6 +96,59 @@ def write_config_value(path: str, key: str, value: str | None) -> None:
     if kept != lines:
         with open(path, "w") as f:
             f.writelines(kept)
+
+
+# OAuth2 errors meaning that the credentials (or the refresh token) are not valid
+AUTH_ERRORS = ("invalid_grant", "invalid_client", "unauthorized_client")
+
+# "status: 401" in an upstream error dumped as YAML (see get_auth_error)
+_UPSTREAM_UNAUTHORIZED = re.compile(r'^\s*status:\s*"?(401|403)"?\s*$', re.MULTILINE)
+
+
+def get_auth_error(response: requests.Response) -> dict | None:
+    """Return the error payload (``{"error": ..., "error_description": ...}``)
+    of a token request rejected for invalid credentials, or None.
+
+    Depending on the account type, the identity service reports invalid
+    credentials in different ways:
+
+    - a plain OAuth2 error, with a 400 status (WEkEO accounts)::
+
+        {"error": "invalid_grant", "error_description": "Authentication failed for ..."}
+
+    - the OAuth2 error wrapped as a JSON string in a 500 error (CMEMS accounts)::
+
+        {"message": "{\"error\":\"invalid_grant\", ...}", "http_status_code": 500}
+
+    - the upstream 401 error dumped as YAML in a 500 error (EUMETSAT accounts)::
+
+        {"message": "--- ...\nstatus: 401\nerror: \"Unauthorized\"\n...", "http_status_code": 500}
+    """
+    try:
+        payload = response.json()
+    except ValueError:
+        return None
+
+    message = payload.get("message") if isinstance(payload, dict) else None
+    if isinstance(message, str):
+        try:
+            payload = json.loads(message)
+        except ValueError:
+            if _UPSTREAM_UNAUTHORIZED.search(message):
+                return {"error": "unauthorized", "error_description": None}
+            return None
+
+    if isinstance(payload, dict):
+        if payload.get("error") in AUTH_ERRORS:
+            return payload
+        if payload.get("status") in (401, 403):  # upstream error wrapped as JSON
+            return {"error": "unauthorized", "error_description": None}
+    return None
+
+
+def is_rejected(response: requests.Response) -> bool:
+    """Whether a token request failed because of the credentials, not the service."""
+    return response.status_code in (400, 401, 403) or get_auth_error(response) is not None
 
 
 def shorten(r, length=80):
@@ -198,27 +253,31 @@ def complete_s3_upload(
 
 
 class HDAError(Exception):
-    pass
+    """Base class of all the errors raised by this client."""
 
 
 class ConfigurationError(HDAError):
-    pass
+    """The credentials are missing or incomplete, or the interactive login was cancelled or failed."""
 
 
 class RequestFailedError(HDAError):
-    pass
+    """A data order failed on the server side while it was being prepared for download."""
 
 
 class DownloadSizeError(HDAError):
-    pass
+    """Fewer bytes were downloaded than the size announced by the server."""
 
 
 class QuotaReachedError(HDAError):
-    pass
+    """The request quota was exhausted (HTTP 429). The message says when new requests are allowed."""
+
+
+class AuthenticationError(ConfigurationError):
+    """The identity service rejected the credentials."""
 
 
 class S3InitializeError(HDAError):
-    pass
+    """The S3 client could not be created, or the multipart upload could not be started."""
 
 
 class Paginator:
@@ -520,7 +579,19 @@ class Configuration:
         given inputs.
         Please refer to the :doc:`usage` page for examples.
     :type path: str
+    :param prompt: Whether to ask for the credentials when none are found, in an
+        interactive session (terminal or notebook). They are then checked and saved to
+        the configuration file. Set ``HDA_NO_PROMPT=1`` to disable it globally.
+        See :func:`hda.login`.
+    :type prompt: bool
     """
+
+    url: str
+    user: str | None
+    password: str | None
+    verify: bool
+    path: str | None
+    origin: str | None
 
     def __init__(
         self,
@@ -529,6 +600,7 @@ class Configuration:
         password: str | _FromEnv | None = _FROM_ENV,
         verify: bool = True,
         path: str | None = None,
+        prompt: bool = True,
     ):
         # Environment variables are read at call time (not at import time).
         # Passing None explicitly still means "do not use the environment".
@@ -558,7 +630,16 @@ class Configuration:
             credentials["password"] = password
 
         if credentials["user"] is None or credentials["password"] is None:
-            raise ConfigurationError("Missing or incomplete configuration")
+            from hda.credentials import login, prompt_allowed
+
+            if not (prompt and prompt_allowed()):
+                raise ConfigurationError(
+                    "Missing or incomplete configuration. Run hda.login() to store your credentials, "
+                    "or see https://hda.readthedocs.io/en/latest/installation.html"
+                )
+            entered = login(dotrc, url=url or None, verify=verify, force=True)
+            credentials = {"user": entered.user, "password": entered.password}
+            config = read_config(dotrc) if os.path.isfile(dotrc) else {}
 
         self.url = url or BROKER_URL
         self.user = credentials["user"]
@@ -664,7 +745,7 @@ class Client:
             payload = self._get_token()
             if "error" in payload:
                 logger.debug("Token payload: %s", shorten(payload))
-                raise ConfigurationError(payload["error_description"])
+                raise AuthenticationError(payload.get("error_description") or payload["error"])
             self._access_token = payload["access_token"]
             self._refresh_token = payload["refresh_token"]
             self._token_expiration = now + payload["expires_in"]
@@ -692,6 +773,8 @@ class Client:
 
             # Try the origin that worked last first, then the others
             origins = [self._origin, *(o for o in TOKEN_ORIGINS if o != self._origin)]
+            description = "Invalid user credentials"
+            failure = None  # a failure that is not about the credentials
 
             for origin in origins:
                 payload = {**base_payload, "origin": origin} if origin else base_payload
@@ -708,7 +791,23 @@ class Client:
                         self.config.save_origin(origin)
                     return response
 
-            response.raise_for_status()
+                if is_rejected(response):
+                    error = get_auth_error(response) or {}
+                    description = error.get("error_description") or description
+                    logger.debug("Credentials rejected for origin %s: %s", origin, error or response.status_code)
+                else:
+                    failure = response
+
+            if failure is not None:
+                # The service failed for at least one origin, so the credentials
+                # might be valid: report the service error
+                failure.raise_for_status()
+
+            accounts = ", ".join(ORIGIN_NAMES[o] for o in TOKEN_ORIGINS[:-1])
+            raise AuthenticationError(
+                f"{description} for '{self.config.user}' "
+                f"(tried {accounts} and {ORIGIN_NAMES[TOKEN_ORIGINS[-1]]} accounts)"
+            )
 
         def refresh_token():
             return requests.post(
@@ -719,7 +818,8 @@ class Client:
 
         if self._refresh_token is not None:
             r = refresh_token()
-            if r.status_code in (requests.codes.forbidden, requests.codes.bad_request):
+            if r.status_code != 200 and is_rejected(r):
+                # Expired or revoked refresh token: log in again
                 r = get_new_token()
         else:
             r = get_new_token()

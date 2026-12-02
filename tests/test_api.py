@@ -5,7 +5,7 @@ from unittest.mock import MagicMock
 import pytest
 import requests
 import responses
-from conftest import API, BASE, REFRESH_URL, TOKEN_PAYLOAD, TOKEN_URL
+from conftest import API, BASE, INVALID_CREDENTIALS, REFRESH_URL, REJECTIONS, TOKEN_PAYLOAD, TOKEN_URL, reject
 
 from hda import api
 
@@ -227,13 +227,92 @@ class TestToken:
 
     def test_all_origins_rejected(self, config, mocked):
         mocked.post(TOKEN_URL, status=401)
-        with pytest.raises(requests.HTTPError):
+        with pytest.raises(api.AuthenticationError, match="tried WEkEO, EUMETSAT and CMEMS accounts"):
+            _ = api.Client(config=config).token
+
+    def test_wrapped_invalid_credentials(self, config, mocked):
+        # The identity service reports bad credentials as a 500 with a wrapped OAuth2 error
+        mocked.post(TOKEN_URL, status=500, json=INVALID_CREDENTIALS)
+
+        with pytest.raises(api.AuthenticationError) as exc:
+            _ = api.Client(config=config).token
+
+        assert str(exc.value) == ("Invalid user credentials for 'user' (tried WEkEO, EUMETSAT and CMEMS accounts)")
+        assert isinstance(exc.value, api.ConfigurationError)  # existing handlers keep working
+        assert len(mocked.calls) == 3
+
+    def test_live_rejections_of_every_account_type(self, config, mocked):
+        # Each origin rejects bad credentials differently (400, wrapped JSON, wrapped YAML)
+        mocked.add_callback(responses.POST, TOKEN_URL, callback=lambda r: reject(json.loads(r.body).get("origin")))
+
+        with pytest.raises(api.AuthenticationError) as exc:
+            _ = api.Client(config=config).token
+
+        assert str(exc.value) == "Invalid user credentials for 'user' (tried WEkEO, EUMETSAT and CMEMS accounts)"
+
+    @pytest.mark.parametrize("origin", list(REJECTIONS))
+    def test_each_account_type_rejection_is_recognised(self, origin):
+        status, body = REJECTIONS[origin]
+        response = MagicMock(status_code=status)
+        response.json.return_value = body
+        assert api.is_rejected(response)
+        assert api.get_auth_error(response) is not None
+
+    @pytest.mark.parametrize(
+        ("body", "is_auth_error"),
+        [
+            ({"message": '{"status": 401, "error": "Unauthorized"}'}, True),  # upstream 401 as JSON
+            ({"message": "---\nstatus: 403\nerror: Forbidden\n"}, True),  # upstream 403 as YAML
+            ({"message": "---\nstatus: 500\nerror: Internal Server Error\n"}, False),
+            ({"message": "Gateway timeout, status: 401 maybe"}, False),  # not a status line
+            ({"message": '{"status": 502}'}, False),
+            (["not", "a", "dict"], False),
+        ],
+    )
+    def test_get_auth_error_wrapped_statuses(self, body, is_auth_error):
+        response = MagicMock(status_code=500)
+        response.json.return_value = body
+        assert (api.get_auth_error(response) is not None) is is_auth_error
+
+    def test_plain_oauth_error(self, config, mocked):
+        mocked.post(TOKEN_URL, status=400, json={"error": "invalid_grant", "error_description": "Account disabled"})
+        with pytest.raises(api.AuthenticationError, match="Account disabled for 'user'"):
+            _ = api.Client(config=config).token
+
+    @pytest.mark.parametrize(
+        "body",
+        [
+            "",  # no body
+            '{"message": "Internal error", "http_status_code": 500}',  # message is not JSON
+            '{"message": "{\\"error\\":\\"server_error\\"}"}',  # not a credentials error
+        ],
+    )
+    def test_service_errors_are_not_reported_as_bad_credentials(self, config, mocked, body):
+        mocked.post(TOKEN_URL, status=500, body=body)
+        with pytest.raises(requests.HTTPError, match="500"):
+            _ = api.Client(config=config).token
+
+    def test_service_error_on_one_origin_wins(self, config, mocked):
+        # If any origin failed for another reason, the credentials may well be valid
+        mocked.post(TOKEN_URL, status=500, json=INVALID_CREDENTIALS)
+        mocked.post(TOKEN_URL, status=503)
+        mocked.post(TOKEN_URL, status=500, json=INVALID_CREDENTIALS)
+
+        with pytest.raises(requests.HTTPError, match="503"):
             _ = api.Client(config=config).token
 
     def test_error_payload(self, config, mocked):
         mocked.post(TOKEN_URL, json={"error": "invalid_grant", "error_description": "Bad credentials"})
         with pytest.raises(api.ConfigurationError, match="Bad credentials"):
             _ = api.Client(config=config).token
+
+    def test_refresh_service_error_is_raised(self, client, mocked):
+        mocked.post(REFRESH_URL, status=503)
+        client._refresh_token = "RT"
+        client._token_expiration = 0
+
+        with pytest.raises(requests.HTTPError, match="503"):
+            _ = client.token
 
     def test_expired_token_is_refreshed(self, client, mocked):
         mocked.post(REFRESH_URL, json={**TOKEN_PAYLOAD, "access_token": "AT2"})
@@ -244,9 +323,12 @@ class TestToken:
         assert mocked.calls[-1].request.url == REFRESH_URL
         assert mocked.calls[-1].request.body == "refresh_token=RT"
 
-    @pytest.mark.parametrize("status", [400, 403])
-    def test_rejected_refresh_falls_back_to_login(self, client, mocked, status):
-        mocked.post(REFRESH_URL, status=status)
+    @pytest.mark.parametrize(
+        ("status", "body"),
+        [(400, None), (403, None), (500, INVALID_CREDENTIALS)],
+    )
+    def test_rejected_refresh_falls_back_to_login(self, client, mocked, status, body):
+        mocked.post(REFRESH_URL, status=status, json=body)
         client._refresh_token = "RT"
         client._token_expiration = 0
 
@@ -281,7 +363,7 @@ class TestTokenOrigin:
             origin = json.loads(request.body).get("origin")
             if origin == accepted_origin:
                 return 200, {}, json.dumps(TOKEN_PAYLOAD)
-            return 401, {}, ""
+            return reject(origin)
 
         mocked.add_callback(responses.POST, TOKEN_URL, callback=gettoken)
 
