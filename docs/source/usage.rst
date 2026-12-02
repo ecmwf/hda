@@ -54,6 +54,19 @@ While it is not recommended, nothing prohibit to mix those methods. In that case
 
 Please note that, since version 2.40, the usage of the API is no longer limited to WEkEO users. EUMETSAT and CMEMS credentials are equally accepted.
 
+Since version 2.41, the client remembers which kind of account your credentials belong to, so that later logins
+need a single request. With EUMETSAT or CMEMS credentials, an ``origin`` line is added to the configuration file
+the credentials were read from:
+
+.. code-block:: ini
+
+    user: username
+    password: password
+    origin: eumetsat
+
+The line is only written when that file holds the same user that logged in, and it is updated automatically if
+it stops matching your account. You can also delete it at any time.
+
 Advanced client usage
 ---------------------
 

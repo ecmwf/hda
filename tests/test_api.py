@@ -4,7 +4,8 @@ from unittest.mock import MagicMock
 
 import pytest
 import requests
-from conftest import API, REFRESH_URL, TOKEN_PAYLOAD, TOKEN_URL
+import responses
+from conftest import API, BASE, REFRESH_URL, TOKEN_PAYLOAD, TOKEN_URL
 
 from hda import api
 
@@ -46,8 +47,43 @@ def _mock_download(mocked, download_id="D1", body=b"0123456789", filename="produ
 
 def test_read_config(tmp_path):
     rc = tmp_path / "hdarc"
-    rc.write_text("url: https://x/\nuser: me\npassword: p:a:ss\nverify: 0\nother: ignored\nno colon here\n")
-    assert api.read_config(str(rc)) == {"url": "https://x/", "user": "me", "password": "p:a:ss", "verify": "0"}
+    rc.write_text(
+        "url: https://x/\nuser: me\npassword: p:a:ss\nverify: 0\norigin: cmems\nother: ignored\nno colon here\n"
+    )
+    assert api.read_config(str(rc)) == {
+        "url": "https://x/",
+        "user": "me",
+        "password": "p:a:ss",
+        "verify": "0",
+        "origin": "cmems",
+    }
+
+
+class TestWriteConfigValue:
+    def test_appends_new_key(self, tmp_path):
+        rc = tmp_path / "hdarc"
+        rc.write_text("user: me\npassword: pw")  # no trailing newline
+        api.write_config_value(str(rc), "origin", "eumetsat")
+        assert rc.read_text() == "user: me\npassword: pw\norigin: eumetsat\n"
+
+    def test_replaces_existing_key_and_keeps_other_lines(self, tmp_path):
+        rc = tmp_path / "hdarc"
+        rc.write_text("# my account\nuser: me\norigin: cmems\npassword: pw\n")
+        api.write_config_value(str(rc), "origin", "eumetsat")
+        assert rc.read_text() == "# my account\nuser: me\npassword: pw\norigin: eumetsat\n"
+
+    def test_none_removes_key(self, tmp_path):
+        rc = tmp_path / "hdarc"
+        rc.write_text("user: me\norigin: cmems\npassword: pw\n")
+        api.write_config_value(str(rc), "origin", None)
+        assert rc.read_text() == "user: me\npassword: pw\n"
+
+    def test_unchanged_file_is_not_rewritten(self, tmp_path):
+        rc = tmp_path / "hdarc"
+        rc.write_text("user: me\npassword: pw\n")
+        mtime = rc.stat().st_mtime_ns
+        api.write_config_value(str(rc), "origin", None)
+        assert rc.stat().st_mtime_ns == mtime
 
 
 def test_shorten():
@@ -216,6 +252,115 @@ class TestToken:
 
         assert client.token == "AT"
         assert [c.request.url for c in mocked.calls] == [REFRESH_URL, TOKEN_URL]
+
+
+class TestTokenOrigin:
+    """The federated origin that authenticates is cached for the session and in .hdarc."""
+
+    @pytest.fixture
+    def hdarc(self, isolated_env, tmp_path):
+        rc = tmp_path / "hdarc"
+        rc.write_text("user: user\npassword: secret\n")
+        return rc
+
+    @staticmethod
+    def _login(client):
+        client._token_expiration = None
+        client._refresh_token = None
+        return client.token
+
+    @staticmethod
+    def _origins(mocked):
+        return [json.loads(c.request.body).get("origin") for c in mocked.calls if c.request.url == TOKEN_URL]
+
+    @staticmethod
+    def _register_account(mocked, accepted_origin):
+        """Identity server that accepts the credentials for one origin only (None = WEkEO)."""
+
+        def gettoken(request):
+            origin = json.loads(request.body).get("origin")
+            if origin == accepted_origin:
+                return 200, {}, json.dumps(TOKEN_PAYLOAD)
+            return 401, {}, ""
+
+        mocked.add_callback(responses.POST, TOKEN_URL, callback=gettoken)
+
+    def test_origin_is_cached_for_the_session(self, config, mocked):
+        self._register_account(mocked, "eumetsat")
+        client = api.Client(config=config)
+
+        self._login(client)
+        self._login(client)
+
+        assert self._origins(mocked) == [None, "eumetsat", "eumetsat"]
+        assert config.path is None  # nothing to write to
+
+    def test_origin_is_written_to_hdarc(self, hdarc, mocked):
+        self._register_account(mocked, "eumetsat")
+        config = api.Configuration(url=BASE, path=str(hdarc))
+
+        self._login(api.Client(config=config))
+
+        assert hdarc.read_text() == "user: user\npassword: secret\norigin: eumetsat\n"
+
+    def test_origin_is_read_from_hdarc(self, hdarc, mocked):
+        hdarc.write_text("user: user\npassword: secret\norigin: eumetsat\n")
+        self._register_account(mocked, "eumetsat")
+        config = api.Configuration(url=BASE, path=str(hdarc))
+        assert config.origin == "eumetsat"
+
+        self._login(api.Client(config=config))
+
+        assert self._origins(mocked) == ["eumetsat"]
+
+    def test_stale_origin_falls_back_and_is_updated(self, hdarc, mocked):
+        hdarc.write_text("user: user\npassword: secret\norigin: cmems\n")
+        self._register_account(mocked, "eumetsat")
+        config = api.Configuration(url=BASE, path=str(hdarc))
+
+        self._login(api.Client(config=config))
+
+        assert self._origins(mocked) == ["cmems", None, "eumetsat"]
+        assert hdarc.read_text() == "user: user\npassword: secret\norigin: eumetsat\n"
+
+    def test_stale_origin_is_removed_for_a_wekeo_account(self, hdarc, mocked):
+        hdarc.write_text("user: user\npassword: secret\norigin: cmems\n")
+        self._register_account(mocked, None)
+        config = api.Configuration(url=BASE, path=str(hdarc))
+
+        self._login(api.Client(config=config))
+
+        assert self._origins(mocked) == ["cmems", None]
+        assert hdarc.read_text() == "user: user\npassword: secret\n"
+
+    def test_wekeo_account_leaves_hdarc_untouched(self, hdarc, mocked):
+        self._register_account(mocked, None)
+        config = api.Configuration(url=BASE, path=str(hdarc))
+
+        self._login(api.Client(config=config))
+
+        assert hdarc.read_text() == "user: user\npassword: secret\n"
+
+    def test_hdarc_of_another_user_is_not_touched(self, hdarc, mocked):
+        hdarc.write_text("user: someone-else\npassword: x\norigin: cmems\n")
+        self._register_account(mocked, "eumetsat")
+        config = api.Configuration(url=BASE, user="user", password="secret", path=str(hdarc))
+        assert config.origin is None  # the stored origin is someone else's
+
+        self._login(api.Client(config=config))
+
+        assert self._origins(mocked) == [None, "eumetsat"]
+        assert hdarc.read_text() == "user: someone-else\npassword: x\norigin: cmems\n"
+
+    def test_write_failure_does_not_break_login(self, hdarc, mocked, monkeypatch, caplog):
+        self._register_account(mocked, "eumetsat")
+        monkeypatch.setattr(api, "write_config_value", MagicMock(side_effect=PermissionError("read-only")))
+        client = api.Client(config=api.Configuration(url=BASE, path=str(hdarc)))
+
+        with caplog.at_level(logging.WARNING):
+            assert self._login(client) == "AT"
+        assert "Could not store the authentication origin" in caplog.text
+        assert client._origin == "eumetsat"
 
 
 def test_session_has_bearer_token(client):

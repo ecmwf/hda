@@ -54,6 +54,10 @@ BROKER_URL = "https://gateway.prod.wekeo2.eu/hda-broker/"
 ITEMS_PER_PAGE = 100
 S3_MIN_PART_SIZE = 10 * 1024 * 1024  # 10 MB minimum part size for S3 MPU
 
+# WEkEO authentication includes multiple federated accounts.
+# None is the WEkEO account itself (no "origin" in the token request).
+TOKEN_ORIGINS = (None, "eumetsat", "cmems")
+
 logger = logging.getLogger(__name__)
 
 
@@ -69,9 +73,27 @@ def read_config(path: str) -> dict:
         for line in f.readlines():
             if ":" in line:
                 k, v = line.strip().split(":", 1)
-                if k in ("url", "user", "password", "verify"):
+                if k in ("url", "user", "password", "verify", "origin"):
                     config[k] = v.strip()
     return config
+
+
+def write_config_value(path: str, key: str, value: str | None) -> None:
+    """Set `key` in the configuration file at `path`, or remove it when `value` is None.
+    All other lines are kept as they are. The file is rewritten in place, so its
+    permissions are preserved."""
+    with open(path) as f:
+        lines = f.readlines()
+
+    kept = [line for line in lines if line.strip().split(":", 1)[0] != key]
+    if value is not None:
+        if kept and not kept[-1].endswith("\n"):
+            kept[-1] += "\n"
+        kept.append(f"{key}: {value}\n")
+
+    if kept != lines:
+        with open(path, "w") as f:
+            f.writelines(kept)
 
 
 def shorten(r, length=80):
@@ -518,6 +540,7 @@ class Configuration:
             password = os.environ.get("HDA_PASSWORD")
 
         credentials: dict[str, str | None] = {"user": None, "password": None}
+        config: dict[str, str] = {}
 
         dotrc = path or os.environ.get("HDA_RC", os.path.expanduser("~/.hdarc"))
 
@@ -541,6 +564,25 @@ class Configuration:
         self.user = credentials["user"]
         self.password = credentials["password"]
         self.verify = verify
+        self.path = dotrc if os.path.isfile(dotrc) else None
+        # The stored origin belongs to the account in the file: ignore it for other users
+        self.origin = config.get("origin") if config.get("user") == self.user else None
+
+    def save_origin(self, origin: str | None) -> None:
+        """Remember which federated origin authenticates this account.
+
+        The origin is written to the configuration file only if the file exists and
+        holds this same user's credentials. A failure to write is only logged.
+        """
+        self.origin = origin
+        if self.path is None:
+            return
+        try:
+            if read_config(self.path).get("user") != self.user:
+                return
+            write_config_value(self.path, "origin", origin)
+        except OSError as e:
+            logger.warning("Could not store the authentication origin in %s: %s", self.path, e)
 
 
 class Client:
@@ -584,6 +626,8 @@ class Client:
         self._refresh_token = None
         self._token_expiration = None
         self._tqdm_position = cycle(range(self.max_workers))
+        # Federated origin that authenticated last; starts from the one stored in .hdarc
+        self._origin: str | None = getattr(self.config, "origin", None)
 
     def full_url(self, *args):
         """Returns the full URL of the API by appending the `args` to
@@ -646,8 +690,8 @@ class Client:
                 "password": self.config.password,
             }
 
-            # WEkEO authentication includes multiple federated accounts
-            origins = [None, "eumetsat", "cmems"]
+            # Try the origin that worked last first, then the others
+            origins = [self._origin, *(o for o in TOKEN_ORIGINS if o != self._origin)]
 
             for origin in origins:
                 payload = {**base_payload, "origin": origin} if origin else base_payload
@@ -658,6 +702,10 @@ class Client:
                 )
 
                 if response.status_code == 200:
+                    if origin != self._origin:
+                        logger.debug("Authenticated with origin %s", origin)
+                        self._origin = origin
+                        self.config.save_origin(origin)
                     return response
 
             response.raise_for_status()
