@@ -12,7 +12,7 @@ repos:
       - id: end-of-file-fixer
       - id: trailing-whitespace
   - repo: https://github.com/astral-sh/ruff-pre-commit
-    rev: v0.8.6
+    rev: v0.17.6  # keep in sync with ruff in uv.lock
     hooks:
       - id: ruff
         args: [--fix]
