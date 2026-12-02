@@ -21,6 +21,7 @@ import io
 import json
 import logging
 import os
+import posixpath
 import time
 import warnings
 from enum import Enum
@@ -501,9 +502,9 @@ class Configuration:
 
     def __init__(
         self,
-        url: str | None | _FromEnv = _FROM_ENV,
-        user: str | None | _FromEnv = _FROM_ENV,
-        password: str | None | _FromEnv = _FROM_ENV,
+        url: str | _FromEnv | None = _FROM_ENV,
+        user: str | _FromEnv | None = _FROM_ENV,
+        password: str | _FromEnv | None = _FROM_ENV,
         verify: bool = True,
         path: str | None = None,
     ):
@@ -1152,7 +1153,9 @@ class Client:
             logger.debug("Headers: %s", response.headers)
 
             if to_s3:
-                s3_key = os.path.join(s3_key_prefix, filename).lstrip("/")
+                assert s3_bucket is not None  # validated by init_s3_client
+                # S3 keys always use "/" as separator, whatever the local OS
+                s3_key = posixpath.join(s3_key_prefix, filename).lstrip("/")
                 total_downloaded = self._stream_to_s3(
                     response,
                     s3_client,
