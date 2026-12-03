@@ -17,9 +17,10 @@
 # does it submit to any jurisdiction.
 
 import importlib
+import importlib.util
 import os
 import sys
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
 import pytest
 import requests
@@ -45,13 +46,23 @@ def test_empty_hda_credentials_are_unavailable(monkeypatch):
     assert _credentials_available() is False
 
 
-@pytest.fixture
-def fresh_hda_api():
-    from importlib import reload
+def _load_isolated_api():
+    """Import a private copy of hda.api, leaving the real module untouched.
 
+    Reloading hda.api in place would leave stale classes (exceptions, sentinels)
+    in every other test module that imported from it.
+    """
     import hda.api
 
-    return reload(hda.api)
+    spec = importlib.util.spec_from_file_location("_hda_api_isolated", hda.api.__file__)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.fixture
+def fresh_hda_api():
+    return _load_isolated_api()
 
 
 @pytest.mark.skipif(NO_HDARC, reason="No access to HDA")
@@ -91,7 +102,29 @@ def test_mixed_config():
     assert c.config.password == "TP"
 
 
-@pytest.mark.skipif(NO_HDARC, reason="No access to HDA")
+def test_config_reads_environment_at_call_time(monkeypatch, tmp_path):
+    # Env vars set after `import hda` must be honoured.
+    monkeypatch.setenv("HDA_RC", str(tmp_path / "missing-hdarc"))
+    monkeypatch.setenv("HDA_URL", "https://example.invalid")
+    monkeypatch.setenv("HDA_USER", "ENVUSER")
+    monkeypatch.setenv("HDA_PASSWORD", "ENVPASSWORD")
+
+    config = Configuration()
+    assert config.url == "https://example.invalid"
+    assert config.user == "ENVUSER"
+    assert config.password == "ENVPASSWORD"
+
+
+def test_config_explicit_none_ignores_environment(monkeypatch):
+    # Passing None explicitly falls back to the config file, not the environment.
+    monkeypatch.setenv("HDA_USER", "ENVUSER")
+    monkeypatch.setenv("HDA_PASSWORD", "ENVPASSWORD")
+
+    config = Configuration(user=None, password=None, path=CUSTOM_HDRRC)
+    assert config.user == "TESTUSER"
+    assert config.password == "TESTPASSWORD"
+
+
 def test_search_results_slicing():
     r = [
         {"id": 0, "properties": {"size": 10}},
@@ -100,7 +133,7 @@ def test_search_results_slicing():
         {"id": 3, "properties": {"size": 40}},
         {"id": 4, "properties": {"size": 50}},
     ]
-    s = SearchResults(Client(), r, None)
+    s = SearchResults(MagicMock(), r, None)  # slicing never touches the client
     assert len(s[0]) == 1
     assert s[0].results[0] == r[0]
     assert s[0].volume == 10
@@ -131,8 +164,7 @@ def test_hda_e2e():
 
 
 def test_has_s3_true_when_boto3_present():
-    # Ensure boto3 import works
-    assert "boto3" in sys.modules or importlib.util.find_spec("boto3") is not None
+    pytest.importorskip("boto3")
 
     from hda.api import _HAS_S3
 
@@ -140,18 +172,10 @@ def test_has_s3_true_when_boto3_present():
 
 
 def test_has_s3_false_when_boto3_missing(monkeypatch):
+    # A None entry in sys.modules makes `import boto3` raise ImportError
     monkeypatch.setitem(sys.modules, "boto3", None)
 
-    with patch("importlib.util.find_spec", return_value=None):
-        importlib.invalidate_caches()
-        # Force reload to retry imports
-        from importlib import reload
-
-        import hda.api
-
-        reload(hda.api)
-
-        assert hda.api._HAS_S3 is False
+    assert _load_isolated_api()._HAS_S3 is False
 
 
 def test_download_s3_raises_importerror_when_missing_s3(monkeypatch, fresh_hda_api):
@@ -175,6 +199,7 @@ def test_download_s3_raises_importerror_when_missing_s3(monkeypatch, fresh_hda_a
 
 
 def test_s3_upload_called(monkeypatch, fresh_hda_api):
+    pytest.importorskip("boto3")
     monkeypatch.setattr(fresh_hda_api, "_HAS_S3", True)
 
     config = MagicMock()
@@ -216,7 +241,9 @@ def test_quota_reached(monkeypatch, fresh_hda_api):
         "X-Quota-Reset": "1700000000",
     }
 
-    config = Configuration(user="TU", password="TP")
+    # Use the reloaded module's Configuration: classes from before the reload
+    # hold stale module-level objects (e.g. the environment sentinel).
+    config = fresh_hda_api.Configuration(user="TU", password="TP")
     client = fresh_hda_api.Client(config=config)
 
     mock_session = MagicMock()
