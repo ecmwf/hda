@@ -1,5 +1,8 @@
 import json
 import logging
+import os
+import stat
+from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
@@ -84,6 +87,79 @@ class TestWriteConfigValue:
         mtime = rc.stat().st_mtime_ns
         api.write_config_value(str(rc), "origin", None)
         assert rc.stat().st_mtime_ns == mtime
+
+    def test_creates_missing_file(self, tmp_path):
+        rc = tmp_path / "hdarc"
+        api.write_config_values(str(rc), {"user": "me", "origin": None})
+        assert rc.read_text() == "user: me\n"
+
+    @pytest.mark.skipif(os.name != "posix", reason="POSIX permissions")
+    def test_keeps_permissions(self, tmp_path):
+        rc = tmp_path / "hdarc"
+        rc.write_text("user: me\n")
+        rc.chmod(0o644)
+        api.write_config_value(str(rc), "origin", "cmems")
+        assert stat.S_IMODE(rc.stat().st_mode) == 0o644
+
+    @pytest.mark.skipif(os.name != "posix", reason="POSIX permissions")
+    def test_content_is_never_exposed_with_old_permissions(self, tmp_path, monkeypatch):
+        rc = tmp_path / "hdarc"
+        rc.write_text("url: x\n")
+        rc.chmod(0o644)
+        real_replace = os.replace
+        seen = []
+
+        def replace(src, dst):
+            seen.append((stat.S_IMODE(os.stat(src).st_mode), Path(src).read_text()))
+            real_replace(src, dst)
+
+        monkeypatch.setattr(api.os, "replace", replace)
+        api.write_config_values(str(rc), {"password": "secret"}, mode=0o600)
+
+        assert seen == [(0o600, "url: x\npassword: secret\n")]
+        assert stat.S_IMODE(rc.stat().st_mode) == 0o600
+
+    def test_chmod_failure_writes_nothing(self, tmp_path, monkeypatch):
+        rc = tmp_path / "hdarc"
+        rc.write_text("url: x\n")
+        monkeypatch.setattr(api.os, "chmod", MagicMock(side_effect=PermissionError("nope")))
+
+        with pytest.raises(PermissionError):
+            api.write_config_values(str(rc), {"password": "secret"}, mode=0o600)
+
+        assert rc.read_text() == "url: x\n"
+        assert os.listdir(tmp_path) == ["hdarc"]
+
+    def test_failed_replace_keeps_original_and_cleans_up(self, tmp_path, monkeypatch):
+        rc = tmp_path / "hdarc"
+        rc.write_text("user: me\n")
+        monkeypatch.setattr(api.os, "replace", MagicMock(side_effect=OSError("disk full")))
+
+        with pytest.raises(OSError, match="disk full"):
+            api.write_config_value(str(rc), "password", "pw")
+
+        assert rc.read_text() == "user: me\n"
+        assert os.listdir(tmp_path) == ["hdarc"]
+
+    @pytest.mark.skipif(os.name != "posix", reason="symbolic links")
+    def test_symlink_is_kept(self, tmp_path):
+        target = tmp_path / "real_hdarc"
+        target.write_text("user: me\n")
+        link = tmp_path / "hdarc"
+        link.symlink_to(target)
+
+        api.write_config_value(str(link), "origin", "cmems")
+
+        assert link.is_symlink()
+        assert target.read_text() == "user: me\norigin: cmems\n"
+
+    @pytest.mark.parametrize("value", [" pw", "pw ", "p\nw", "p\rw"])
+    def test_rejects_values_that_cannot_be_read_back(self, tmp_path, value):
+        rc = tmp_path / "hdarc"
+        rc.write_text("user: me\n")
+        with pytest.raises(ValueError, match="password cannot be stored"):
+            api.write_config_value(str(rc), "password", value)
+        assert rc.read_text() == "user: me\n"
 
 
 def test_shorten():

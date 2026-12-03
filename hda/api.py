@@ -17,12 +17,15 @@
 # does it submit to any jurisdiction.
 
 import concurrent.futures
+import contextlib
 import io
 import json
 import logging
 import os
 import posixpath
 import re
+import stat
+import tempfile
 import time
 import warnings
 from enum import Enum
@@ -80,22 +83,54 @@ def read_config(path: str) -> dict:
     return config
 
 
+def write_config_values(path: str, values: dict[str, str | None], mode: int | None = None) -> None:
+    """Set the given keys in the configuration file at `path`, removing those whose value is None.
+
+    All other lines are kept as they are; the file is created if missing. The content is
+    written to a temporary file that then replaces the original, so a failed write never
+    leaves a truncated file.
+
+    :param mode: Permissions of the file, set before anything is written. Defaults to those
+        of the existing file (0600 for a new one).
+    :raises ValueError: if a value would not be read back unchanged by :func:`read_config`.
+    """
+    for key, value in values.items():
+        if value is not None and (value != value.strip() or "\n" in value or "\r" in value):
+            raise ValueError(f"The {key} cannot be stored: it has surrounding spaces or line breaks")
+
+    path = os.path.realpath(path)  # update the target of a symbolic link, not the link
+    try:
+        with open(path) as f:
+            lines = f.readlines()
+        current_mode = stat.S_IMODE(os.stat(path).st_mode)
+    except FileNotFoundError:
+        lines, current_mode = [], None
+
+    kept = [line for line in lines if line.strip().split(":", 1)[0] not in values]
+    if kept and not kept[-1].endswith("\n"):
+        kept[-1] += "\n"
+    kept += [f"{key}: {value}\n" for key, value in values.items() if value is not None]
+    new_mode = mode or current_mode or 0o600
+
+    if kept == lines and new_mode == current_mode:
+        return
+
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".hdarc.")
+    try:
+        with os.fdopen(fd, "w") as f:
+            os.chmod(tmp, new_mode)
+            f.writelines(kept)
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+
+
 def write_config_value(path: str, key: str, value: str | None) -> None:
     """Set `key` in the configuration file at `path`, or remove it when `value` is None.
-    All other lines are kept as they are. The file is rewritten in place, so its
-    permissions are preserved."""
-    with open(path) as f:
-        lines = f.readlines()
-
-    kept = [line for line in lines if line.strip().split(":", 1)[0] != key]
-    if value is not None:
-        if kept and not kept[-1].endswith("\n"):
-            kept[-1] += "\n"
-        kept.append(f"{key}: {value}\n")
-
-    if kept != lines:
-        with open(path, "w") as f:
-            f.writelines(kept)
+    See :func:`write_config_values`; the file permissions are preserved."""
+    write_config_values(path, {key: value})
 
 
 # OAuth2 errors meaning that the credentials (or the refresh token) are not valid

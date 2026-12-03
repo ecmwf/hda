@@ -235,6 +235,28 @@ class TestLogin:
         assert (config.user, config.origin) == ("me", "eumetsat")
         assert "used for this session only" in caplog.text
 
+    def test_password_with_surrounding_spaces_is_not_saved(self, rc_path, answers, identity, caplog):
+        identity.add(("me", " pw ", None))
+        answers.append(("me", " pw "))
+
+        config = hda.login(str(rc_path), url=BASE)
+
+        assert config.password == " pw "
+        assert not rc_path.exists()
+        assert "used for this session only" in caplog.text
+
+    def test_permission_failure_saves_nothing(self, rc_path, answers, identity, monkeypatch, caplog):
+        rc_path.write_text("url: x\n")
+        identity.add(("me", "pw", None))
+        answers.append(("me", "pw"))
+        monkeypatch.setattr(api.os, "chmod", MagicMock(side_effect=PermissionError("nope")))
+
+        config = hda.login(str(rc_path), url=BASE)
+
+        assert config.password == "pw"
+        assert rc_path.read_text() == "url: x\n"
+        assert "used for this session only" in caplog.text
+
     def test_notebook_message(self, rc_path, answers, identity, monkeypatch):
         shown = []
         display_mod = types.ModuleType("IPython.display")

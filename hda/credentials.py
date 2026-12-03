@@ -38,7 +38,7 @@ from hda.api import (
     Configuration,
     ConfigurationError,
     read_config,
-    write_config_value,
+    write_config_values,
 )
 
 __all__ = ["is_interactive", "login", "prompt_allowed"]
@@ -144,23 +144,13 @@ def _check(user: str, password: str, url: str, verify: bool) -> str | None:
 
 
 def _save(path: str, user: str, password: str, origin: str | None) -> None:
-    """Store the credentials, creating the file readable by its owner only."""
-    directory = os.path.dirname(os.path.abspath(path))
-    os.makedirs(directory, exist_ok=True)
+    """Store the credentials in a file readable by its owner only.
 
-    try:
-        # Created with restricted permissions from the start (no chmod window)
-        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-    except FileExistsError:
-        pass
-    else:
-        os.close(fd)
-
-    for key, value in (("user", user), ("password", password), ("origin", origin)):
-        write_config_value(path, key, value)
-
-    if os.name == "posix":
-        os.chmod(path, 0o600)
+    The permissions are set before the credentials are written; if that fails,
+    nothing is saved. Raises OSError or ValueError when the credentials are not saved.
+    """
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    write_config_values(path, {"user": user, "password": password, "origin": origin}, mode=0o600)
 
 
 def login(
@@ -219,7 +209,7 @@ def login(
     try:
         _save(path, user, password, origin)
         print(f"Credentials saved to {path}")
-    except OSError as e:
+    except (OSError, ValueError) as e:
         logger.warning(
             "Could not save the credentials to %s: %s. They are used for this session only.",
             path,

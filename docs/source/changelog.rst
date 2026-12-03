@@ -6,6 +6,7 @@ Version 2.41
 * Added ``hda.login()``, and an automatic prompt for missing credentials in terminals and notebooks
 * Invalid credentials now raise ``hda.api.AuthenticationError``
 * EUMETSAT and CMEMS accounts are remembered
+* The configuration file is updated atomically, and made private before credentials are written to it
 * Fixed downloads streamed directly to S3
 * Fixed S3 object keys containing backslashes on Windows
 * An expired token is now renewed and the request retried once, instead of failing
