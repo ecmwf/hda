@@ -8,29 +8,29 @@ import requests
 logger = logging.getLogger(__name__)
 
 
-def bytes_to_string(n: int) -> str:
-    """Return a human-readable string."""
+def bytes_to_string(n: float | str) -> str:
+    """Return a human-readable string. Non-numeric values (e.g. "ND") are returned as is."""
     try:
         int(n)
     except ValueError:
         return str(n)
 
+    size = float(n)
     u = ["", "KB", "MB", "GB", "TB", "PB"]
     i = 0
-    while n >= 1024:
-        n /= 1024.0
+    while size >= 1024:
+        size /= 1024.0
         i += 1
-    return "%g%s" % (int(n * 10 + 0.5) / 10.0, u[i])
+    return f"{int(size * 10 + 0.5) / 10.0:g}{u[i]}"
 
 
 def build_quota_warn_message(response: requests.Response, threshold: float = 0.8) -> str | None:
-    limit = response.headers.get("X-Quota-Limit")
-    remaining = response.headers.get("X-Quota-Remaining")
     try:
-        limit, remaining = int(limit), int(remaining)
+        limit = int(response.headers["X-Quota-Limit"])
+        remaining = int(response.headers["X-Quota-Remaining"])
         if remaining / limit > threshold:
             return f"Warning: {remaining} requests remaining out of {limit}."
-    except (TypeError, ValueError):
+    except (KeyError, TypeError, ValueError, ZeroDivisionError):
         pass
 
     return None
@@ -47,7 +47,7 @@ def build_quota_hit_message(response: requests.Response) -> str:
 
     msg = (
         f"{remaining} requests remaining out of {limit}. "
-        f"Please wait until {datetime.fromtimestamp(int(reset)/1000)} "
+        f"Please wait until {datetime.fromtimestamp(int(reset) / 1000)} "
         f"to submit a new request."
     )
     return msg

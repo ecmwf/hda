@@ -16,14 +16,18 @@
 # granted to it by virtue of its status as an intergovernmental organisation nor
 # does it submit to any jurisdiction.
 
-from __future__ import absolute_import, division, print_function, unicode_literals
-
 import logging
+from importlib.metadata import PackageNotFoundError, version
 from logging import NullHandler
 
-from . import api
+from .api import Client, Configuration
+from .credentials import login
+
+try:
+    __version__ = version("hda")
+except PackageNotFoundError:  # running from a source checkout without installing
+    __version__ = "unknown"
 
 logging.getLogger(__name__).addHandler(NullHandler())
 
-Client = api.Client
-Configuration = api.Configuration
+__all__ = ["Client", "Configuration", "__version__", "login"]

@@ -1,6 +1,22 @@
 Changelog
 =========
 
+Version 2.41
+------------
+* Added ``hda.login()``, and an automatic prompt for missing credentials in terminals and notebooks
+* Invalid credentials now raise ``hda.api.AuthenticationError``
+* EUMETSAT and CMEMS accounts are remembered
+* The configuration file is updated atomically, and made private before credentials are written to it
+* Fixed downloads streamed directly to S3
+* Fixed S3 object keys containing backslashes on Windows
+* An expired token is now renewed and the request retried once, instead of failing
+* Persistent connection failures now raise ``requests.ConnectionError`` instead of ``AttributeError``
+* Download errors (e.g. quota reached) are no longer hidden behind an ``UnboundLocalError``
+* Fixed a crash when the server reports a request quota of zero
+* ``HDA_URL``, ``HDA_USER`` and ``HDA_PASSWORD`` are now read when a ``Configuration`` is created
+* Added ``hda.__version__`` and type hints for type checkers
+* Added support for Python 3.13 and 3.14
+
 Version 2.40
 ------------
 * Added support for STAC endpoints
@@ -106,5 +122,3 @@ Version 0.3.1
 Version 0.2.4
 -------------
 * Automatic refreshed token
-
-

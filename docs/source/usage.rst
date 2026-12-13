@@ -52,7 +52,40 @@ While it is not recommended, nothing prohibit to mix those methods. In that case
 3. The custom configuration file if no environment is set
 4. Finally, the *$HOME/.hdarc* file, which is the default one
 
+If no credentials are found in any of these places and you are working in a terminal or a notebook, the client asks
+for them, checks them and saves them to the configuration file (the custom one, if given). In scripts and other
+non-interactive environments, a :class:`hda.api.ConfigurationError` is raised instead. The prompt can be turned off:
+
+.. code-block:: python
+
+    config = Configuration(prompt=False)  # for this configuration only
+
+.. code-block:: shell
+
+    $ export HDA_NO_PROMPT=1  # everywhere
+
+To store new credentials at any time, for example after changing your password, use :func:`hda.login`:
+
+.. code-block:: python
+
+    import hda
+
+    hda.login(force=True)  # or hda.login(path="/custom/config", force=True)
+
 Please note that, since version 2.40, the usage of the API is no longer limited to WEkEO users. EUMETSAT and CMEMS credentials are equally accepted.
+
+Since version 2.41, the client remembers which kind of account your credentials belong to, so that later logins
+need a single request. With EUMETSAT or CMEMS credentials, an ``origin`` line is added to the configuration file
+the credentials were read from:
+
+.. code-block:: ini
+
+    user: username
+    password: password
+    origin: eumetsat
+
+The line is only written when that file holds the same user that logged in, and it is updated automatically if
+it stops matching your account. You can also delete it at any time.
 
 Advanced client usage
 ---------------------

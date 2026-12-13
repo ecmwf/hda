@@ -31,3 +31,5 @@ API
 
 .. autoclass:: StacMixin
    :members:
+
+.. autofunction:: hda.login

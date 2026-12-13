@@ -1,31 +1,105 @@
 [build-system]
-requires = ["setuptools", "wheel"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "hda"
-version = "2.40"
+version = "2.41"
 description = "API to harmonised data access for DIAS/WEkEO."
 authors = [{ name = "ECMWF", email = "software.support@ecmwf.int" }]
-license = { file = "LICENSE.txt" }
+license = "Apache-2.0"
+license-files = ["LICENSE.txt"]
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
-	"requests>=2.5.0",
-    "tqdm"
+    "requests>=2.28",
+    "tqdm>=4.64",
 ]
-urls = { "Homepage" = "https://github.com/ecmwf/hda" }
 keywords = ["API", "data access", "DIAS", "WEkEO"]
 classifiers = [
     "Development Status :: 5 - Production/Stable",
     "Intended Audience :: Developers",
-    "License :: OSI Approved :: Apache Software License",
+    "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
-    "Topic :: Software Development :: Libraries :: Python Modules"
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+    "Typing :: Typed",
 ]
 
 [project.optional-dependencies]
 s3 = ["boto3>=1.17"]
+
+[project.urls]
+Homepage = "https://github.com/ecmwf/hda"
+Documentation = "https://hda.readthedocs.io"
+Source = "https://github.com/ecmwf/hda"
+Issues = "https://github.com/ecmwf/hda/issues"
+Changelog = "https://hda.readthedocs.io/en/latest/changelog.html"
+
+[dependency-groups]
+test = ["pytest>=8", "pytest-cov>=5", "responses>=0.25"]
+lint = ["ruff>=0.8", "mypy>=1.13", "types-requests"]
+docs = ["sphinx>=7"]
+dev = [
+    { include-group = "test" },
+    { include-group = "lint" },
+    "pre-commit>=3.5",
+]
+
+[tool.setuptools.packages.find]
+include = ["hda*"]
+
+[tool.setuptools.package-data]
+hda = ["py.typed"]
+
+[tool.pytest.ini_options]
+minversion = "8.0"
+addopts = ["--verbose", "-ra", "--strict-markers", "--strict-config"]
+testpaths = ["tests"]
+filterwarnings = [
+    "ignore::urllib3.exceptions.InsecureRequestWarning",
+]
+
+[tool.coverage.run]
+source = ["hda"]
+branch = true
+
+[tool.coverage.report]
+show_missing = true
+skip_covered = true
+fail_under = 80
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+extend-exclude = ["demos/*.ipynb"]
+
+[tool.ruff.lint]
+select = [
+    "E", "W",  # pycodestyle
+    "F",       # pyflakes
+    "I",       # isort
+    "UP",      # pyupgrade
+    "B",       # flake8-bugbear
+    "C4",      # flake8-comprehensions
+    "PIE",     # flake8-pie
+    "SIM",     # flake8-simplify
+    "PT",      # flake8-pytest-style
+    "G",       # flake8-logging-format
+    "RUF",     # ruff-specific
+]
+
+[tool.ruff.lint.isort]
+known-first-party = ["hda"]
+# stdlib from 3.11 on; only used by the docs build
+extra-standard-library = ["tomllib"]
+
+[tool.mypy]
+python_version = "3.10"
+packages = ["hda"]
+ignore_missing_imports = true

@@ -16,18 +16,21 @@
 # granted to it by virtue of its status as an intergovernmental organisation nor
 # does it submit to any jurisdiction.
 
-from __future__ import absolute_import, division, print_function, unicode_literals
-
 import concurrent.futures
+import contextlib
 import io
 import json
 import logging
 import os
+import posixpath
+import re
+import stat
+import tempfile
 import time
 import warnings
 from enum import Enum
 from itertools import cycle
-from typing import Any, Optional
+from typing import Any
 from urllib.parse import urljoin
 
 try:
@@ -55,6 +58,11 @@ BROKER_URL = "https://gateway.prod.wekeo2.eu/hda-broker/"
 ITEMS_PER_PAGE = 100
 S3_MIN_PART_SIZE = 10 * 1024 * 1024  # 10 MB minimum part size for S3 MPU
 
+# WEkEO authentication includes multiple federated accounts.
+# None is the WEkEO account itself (no "origin" in the token request).
+TOKEN_ORIGINS = (None, "eumetsat", "cmems")
+ORIGIN_NAMES = {None: "WEkEO", "eumetsat": "EUMETSAT", "cmems": "CMEMS"}
+
 logger = logging.getLogger(__name__)
 
 
@@ -70,9 +78,112 @@ def read_config(path: str) -> dict:
         for line in f.readlines():
             if ":" in line:
                 k, v = line.strip().split(":", 1)
-                if k in ("url", "user", "password", "verify"):
+                if k in ("url", "user", "password", "verify", "origin"):
                     config[k] = v.strip()
     return config
+
+
+def write_config_values(path: str, values: dict[str, str | None], mode: int | None = None) -> None:
+    """Set the given keys in the configuration file at `path`, removing those whose value is None.
+
+    All other lines are kept as they are; the file is created if missing. The content is
+    written to a temporary file that then replaces the original, so a failed write never
+    leaves a truncated file.
+
+    :param mode: Permissions of the file, set before anything is written. Defaults to those
+        of the existing file (0600 for a new one).
+    :raises ValueError: if a value would not be read back unchanged by :func:`read_config`.
+    """
+    for key, value in values.items():
+        if value is not None and (value != value.strip() or "\n" in value or "\r" in value):
+            raise ValueError(f"The {key} cannot be stored: it has surrounding spaces or line breaks")
+
+    path = os.path.realpath(path)  # update the target of a symbolic link, not the link
+    try:
+        with open(path) as f:
+            lines = f.readlines()
+        current_mode = stat.S_IMODE(os.stat(path).st_mode)
+    except FileNotFoundError:
+        lines, current_mode = [], None
+
+    kept = [line for line in lines if line.strip().split(":", 1)[0] not in values]
+    if kept and not kept[-1].endswith("\n"):
+        kept[-1] += "\n"
+    kept += [f"{key}: {value}\n" for key, value in values.items() if value is not None]
+    new_mode = mode or current_mode or 0o600
+
+    if kept == lines and new_mode == current_mode:
+        return
+
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".hdarc.")
+    try:
+        with os.fdopen(fd, "w") as f:
+            os.chmod(tmp, new_mode)
+            f.writelines(kept)
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+
+
+def write_config_value(path: str, key: str, value: str | None) -> None:
+    """Set `key` in the configuration file at `path`, or remove it when `value` is None.
+    See :func:`write_config_values`; the file permissions are preserved."""
+    write_config_values(path, {key: value})
+
+
+# OAuth2 errors meaning that the credentials (or the refresh token) are not valid
+AUTH_ERRORS = ("invalid_grant", "invalid_client", "unauthorized_client")
+
+# "status: 401" in an upstream error dumped as YAML (see get_auth_error)
+_UPSTREAM_UNAUTHORIZED = re.compile(r'^\s*status:\s*"?(401|403)"?\s*$', re.MULTILINE)
+
+
+def get_auth_error(response: requests.Response) -> dict | None:
+    """Return the error payload (``{"error": ..., "error_description": ...}``)
+    of a token request rejected for invalid credentials, or None.
+
+    Depending on the account type, the identity service reports invalid
+    credentials in different ways:
+
+    - a plain OAuth2 error, with a 400 status (WEkEO accounts)::
+
+        {"error": "invalid_grant", "error_description": "Authentication failed for ..."}
+
+    - the OAuth2 error wrapped as a JSON string in a 500 error (CMEMS accounts)::
+
+        {"message": "{\"error\":\"invalid_grant\", ...}", "http_status_code": 500}
+
+    - the upstream 401 error dumped as YAML in a 500 error (EUMETSAT accounts)::
+
+        {"message": "--- ...\nstatus: 401\nerror: \"Unauthorized\"\n...", "http_status_code": 500}
+    """
+    try:
+        payload = response.json()
+    except ValueError:
+        return None
+
+    message = payload.get("message") if isinstance(payload, dict) else None
+    if isinstance(message, str):
+        try:
+            payload = json.loads(message)
+        except ValueError:
+            if _UPSTREAM_UNAUTHORIZED.search(message):
+                return {"error": "unauthorized", "error_description": None}
+            return None
+
+    if isinstance(payload, dict):
+        if payload.get("error") in AUTH_ERRORS:
+            return payload
+        if payload.get("status") in (401, 403):  # upstream error wrapped as JSON
+            return {"error": "unauthorized", "error_description": None}
+    return None
+
+
+def is_rejected(response: requests.Response) -> bool:
+    """Whether a token request failed because of the credentials, not the service."""
+    return response.status_code in (400, 401, 403) or get_auth_error(response) is not None
 
 
 def shorten(r, length=80):
@@ -111,10 +222,10 @@ def get_content_size(response: requests.Response, initial_size: int) -> int:
 
 
 def init_s3_client(
-    s3_bucket: Optional[str],
-    s3_endpoint: Optional[str],
-    s3_access_key_id: Optional[str] = None,
-    s3_secret_access_key: Optional[str] = None,
+    s3_bucket: str | None,
+    s3_endpoint: str | None,
+    s3_access_key_id: str | None = None,
+    s3_secret_access_key: str | None = None,
     s3_verify_ssl=True,
 ) -> Any:
     """Initialize S3 client.
@@ -147,7 +258,7 @@ def init_s3_client(
 
         return client
     except (BotoCoreError, NoCredentialsError) as e:
-        raise S3InitializeError(f"S3 initialization error: {e}")
+        raise S3InitializeError(f"S3 initialization error: {e}") from e
 
 
 def complete_s3_upload(
@@ -167,37 +278,41 @@ def complete_s3_upload(
         )
         logger.info("S3 MultiPart Upload for %s completed.", s3_key)
     except Exception as e:
-        logger.error(f"Failed to complete S3 MultiPart Upload for {s3_key}. Aborting.")
+        logger.error("Failed to complete S3 MultiPart Upload for %s. Aborting.", s3_key)
         s3_client.abort_multipart_upload(
             Bucket=s3_bucket,
             Key=s3_key,
             UploadId=upload_id,
         )
-        raise RuntimeError(f"S3 MultiPart Upload completion failed: {e}")
+        raise RuntimeError(f"S3 MultiPart Upload completion failed: {e}") from e
 
 
 class HDAError(Exception):
-    pass
+    """Base class of all the errors raised by this client."""
 
 
 class ConfigurationError(HDAError):
-    pass
+    """The credentials are missing or incomplete, or the interactive login was cancelled or failed."""
 
 
 class RequestFailedError(HDAError):
-    pass
+    """A data order failed on the server side while it was being prepared for download."""
 
 
 class DownloadSizeError(HDAError):
-    pass
+    """Fewer bytes were downloaded than the size announced by the server."""
 
 
 class QuotaReachedError(HDAError):
-    pass
+    """The request quota was exhausted (HTTP 429). The message says when new requests are allowed."""
+
+
+class AuthenticationError(ConfigurationError):
+    """The identity service rejected the credentials."""
 
 
 class S3InitializeError(HDAError):
-    pass
+    """The S3 client could not be created, or the multipart upload could not be started."""
 
 
 class Paginator:
@@ -351,10 +466,7 @@ class SearchResults:
         return sum_
 
     def __repr__(self):
-        return "SearchResults[items=%s,volume=%s]" % (
-            len(self),
-            bytes_to_string(self.volume),
-        )
+        return f"SearchResults[items={len(self)},volume={bytes_to_string(self.volume)}]"
 
     def __len__(self):
         return len(self.results)
@@ -365,10 +477,7 @@ class SearchResults:
             # since slicing is more permissive
             self.results[index]
 
-            if index != -1:
-                index = slice(index, index + 1, None)
-            else:
-                index = slice(index, None, None)
+            index = slice(index, index + 1, None) if index != -1 else slice(index, None, None)
 
         instance = self.__class__(
             client=self.client,
@@ -389,7 +498,6 @@ class SearchResults:
         s3_secret_access_key=None,
         s3_verify_ssl=True,
     ):
-
         self.client.accept_tac(self.dataset)
 
         download_id = self._get_download_id(result)
@@ -415,7 +523,7 @@ class SearchResults:
         }
         return DataOrderRequest(self.client).run(query)
 
-    def get_download_urls(self, limit: Optional[int] = None):
+    def get_download_urls(self, limit: int | None = None):
         """Utility function to return the list of final download URLs.
         Useful in the context of the Serverless Functions service.
         If the list of results is long, it might take a long time.
@@ -426,10 +534,7 @@ class SearchResults:
             download_id = self._get_download_id(result)
             return self.client.full_url(*[f"dataaccess/download/{download_id}"])
 
-        if limit is not None:
-            results = self.results[:limit]
-        else:
-            results = self.results
+        results = self.results[:limit] if limit is not None else self.results
 
         return [build_url(r) for r in results]
 
@@ -471,9 +576,21 @@ class SearchResults:
             for future in concurrent.futures.as_completed(tasks):
                 try:
                     result = future.result()
-                    logger.info(f"Successfully downloaded: {result}")
+                    logger.info("Successfully downloaded: %s", result)
                 except Exception:
                     logger.exception("Download task failed")
+
+
+class _FromEnv(Enum):
+    """Sentinel: take the value from the corresponding environment variable."""
+
+    TOKEN = 0
+
+    def __repr__(self) -> str:
+        return "<from environment>"
+
+
+_FROM_ENV = _FromEnv.TOKEN
 
 
 class Configuration:
@@ -497,24 +614,47 @@ class Configuration:
         given inputs.
         Please refer to the :doc:`usage` page for examples.
     :type path: str
+    :param prompt: Whether to ask for the credentials when none are found, in an
+        interactive session (terminal or notebook). They are then checked and saved to
+        the configuration file. Set ``HDA_NO_PROMPT=1`` to disable it globally.
+        See :func:`hda.login`.
+    :type prompt: bool
     """
+
+    url: str
+    user: str | None
+    password: str | None
+    verify: bool
+    path: str | None
+    origin: str | None
 
     def __init__(
         self,
-        url=os.environ.get("HDA_URL"),
-        user=os.environ.get("HDA_USER"),
-        password=os.environ.get("HDA_PASSWORD"),
-        verify=True,
-        path=None,
+        url: str | _FromEnv | None = _FROM_ENV,
+        user: str | _FromEnv | None = _FROM_ENV,
+        password: str | _FromEnv | None = _FROM_ENV,
+        verify: bool = True,
+        path: str | None = None,
+        prompt: bool = True,
     ):
-        credentials = {"user": None, "password": None}
+        # Environment variables are read at call time (not at import time).
+        # Passing None explicitly still means "do not use the environment".
+        if url is _FROM_ENV:
+            url = os.environ.get("HDA_URL")
+        if user is _FROM_ENV:
+            user = os.environ.get("HDA_USER")
+        if password is _FROM_ENV:
+            password = os.environ.get("HDA_PASSWORD")
+
+        credentials: dict[str, str | None] = {"user": None, "password": None}
+        config: dict[str, str] = {}
 
         dotrc = path or os.environ.get("HDA_RC", os.path.expanduser("~/.hdarc"))
 
         if os.path.isfile(dotrc):
             config = read_config(dotrc)
 
-            for key in credentials.keys():
+            for key in credentials:
                 if config.get(key):
                     credentials[key] = config.get(key)
 
@@ -525,12 +665,40 @@ class Configuration:
             credentials["password"] = password
 
         if credentials["user"] is None or credentials["password"] is None:
-            raise ConfigurationError("Missing or incomplete configuration")
+            from hda.credentials import login, prompt_allowed
+
+            if not (prompt and prompt_allowed()):
+                raise ConfigurationError(
+                    "Missing or incomplete configuration. Run hda.login() to store your credentials, "
+                    "or see https://hda.readthedocs.io/en/latest/installation.html"
+                )
+            entered = login(dotrc, url=url or None, verify=verify, force=True)
+            credentials = {"user": entered.user, "password": entered.password}
+            config = read_config(dotrc) if os.path.isfile(dotrc) else {}
 
         self.url = url or BROKER_URL
         self.user = credentials["user"]
         self.password = credentials["password"]
         self.verify = verify
+        self.path = dotrc if os.path.isfile(dotrc) else None
+        # The stored origin belongs to the account in the file: ignore it for other users
+        self.origin = config.get("origin") if config.get("user") == self.user else None
+
+    def save_origin(self, origin: str | None) -> None:
+        """Remember which federated origin authenticates this account.
+
+        The origin is written to the configuration file only if the file exists and
+        holds this same user's credentials. A failure to write is only logged.
+        """
+        self.origin = origin
+        if self.path is None:
+            return
+        try:
+            if read_config(self.path).get("user") != self.user:
+                return
+            write_config_value(self.path, "origin", origin)
+        except OSError as e:
+            logger.warning("Could not store the authentication origin in %s: %s", self.path, e)
 
 
 class Client:
@@ -574,6 +742,8 @@ class Client:
         self._refresh_token = None
         self._token_expiration = None
         self._tqdm_position = cycle(range(self.max_workers))
+        # Federated origin that authenticated last; starts from the one stored in .hdarc
+        self._origin: str | None = getattr(self.config, "origin", None)
 
     def full_url(self, *args):
         """Returns the full URL of the API by appending the `args` to
@@ -594,7 +764,7 @@ class Client:
         if url_parts[-2] != "api" and url_parts[-1] != "v1":
             base_url = urljoin(self.config.url, "api/v1")
 
-        full = "/".join([str(x) for x in [base_url] + list(args)])
+        full = "/".join(str(x) for x in (base_url, *args))
         return full
 
     @property
@@ -610,7 +780,7 @@ class Client:
             payload = self._get_token()
             if "error" in payload:
                 logger.debug("Token payload: %s", shorten(payload))
-                raise ConfigurationError(payload["error_description"])
+                raise AuthenticationError(payload.get("error_description") or payload["error"])
             self._access_token = payload["access_token"]
             self._refresh_token = payload["refresh_token"]
             self._token_expiration = now + payload["expires_in"]
@@ -636,8 +806,10 @@ class Client:
                 "password": self.config.password,
             }
 
-            # WEkEO authentication includes multiple federated accounts
-            origins = [None, "eumetsat", "cmems"]
+            # Try the origin that worked last first, then the others
+            origins = [self._origin, *(o for o in TOKEN_ORIGINS if o != self._origin)]
+            description = "Invalid user credentials"
+            failure = None  # a failure that is not about the credentials
 
             for origin in origins:
                 payload = {**base_payload, "origin": origin} if origin else base_payload
@@ -648,9 +820,29 @@ class Client:
                 )
 
                 if response.status_code == 200:
+                    if origin != self._origin:
+                        logger.debug("Authenticated with origin %s", origin)
+                        self._origin = origin
+                        self.config.save_origin(origin)
                     return response
 
-            response.raise_for_status()
+                if is_rejected(response):
+                    error = get_auth_error(response) or {}
+                    description = error.get("error_description") or description
+                    logger.debug("Credentials rejected for origin %s: %s", origin, error or response.status_code)
+                else:
+                    failure = response
+
+            if failure is not None:
+                # The service failed for at least one origin, so the credentials
+                # might be valid: report the service error
+                failure.raise_for_status()
+
+            accounts = ", ".join(ORIGIN_NAMES[o] for o in TOKEN_ORIGINS[:-1])
+            raise AuthenticationError(
+                f"{description} for '{self.config.user}' "
+                f"(tried {accounts} and {ORIGIN_NAMES[TOKEN_ORIGINS[-1]]} accounts)"
+            )
 
         def refresh_token():
             return requests.post(
@@ -661,7 +853,8 @@ class Client:
 
         if self._refresh_token is not None:
             r = refresh_token()
-            if r.status_code in (requests.codes.forbidden, requests.codes.bad_request):
+            if r.status_code != 200 and is_rejected(r):
+                # Expired or revoked refresh token: log in again
                 r = get_new_token()
         else:
             r = get_new_token()
@@ -674,7 +867,7 @@ class Client:
         result = self.dataset(dataset_id)
         tacs = result["terms"]
         for tac in tacs:
-            logger.debug(f"Accepting {tac}")
+            logger.debug("Accepting %s", tac)
             url = f"termsaccepted/{tac}"
             self.put({"accepted": True}, url)
 
@@ -704,11 +897,14 @@ class Client:
         def wrapped(*args, **kwargs):
             tries = 0
             sleep_delay = 10.0
+            token_renewed = False
+            last_error = None
             while tries < self.retry_max:
                 try:
                     r = call(*args, **kwargs)
                 except requests.exceptions.ConnectionError as e:
                     r = None
+                    last_error = e
                     logger.warning(
                         "Recovering from connection error [%s], attempt %s of %s",
                         e,
@@ -728,16 +924,20 @@ class Client:
                     ]:
                         msg = build_quota_warn_message(r, 0.0)
                         if msg is not None:
-                            warnings.warn(msg)
+                            warnings.warn(msg, stacklevel=2)
                         return r
 
                     if r.status_code == requests.codes.forbidden:
                         # If the request is forbidden, either the token is expired or
                         # the credentials are invalid.
-                        # In both cases, we give just another single try.
-                        tries = self.retry_max
+                        # In both cases, we give just another single try with a new token.
+                        if token_renewed:
+                            return r
+                        token_renewed = True
                         logger.debug("Trying to renew the token")
                         self._invalidate_token()
+                        self._attach_auth()
+                        continue
                     elif r.status_code == requests.codes.too_many_requests:
                         msg = build_quota_hit_message(r)
                         logger.warning(msg)
@@ -753,11 +953,15 @@ class Client:
 
                 tries += 1
 
-                logger.warning("Retrying in %s seconds", self.sleep_max)
+                logger.warning("Retrying in %s seconds", sleep_delay)
                 time.sleep(sleep_delay)
                 sleep_delay *= 1.5
                 if sleep_delay > self.sleep_max:
                     sleep_delay = self.sleep_max
+
+            if r is None and last_error is not None:
+                # Every attempt failed to connect: surface the error rather than None
+                raise last_error
 
             return r
 
@@ -912,27 +1116,29 @@ class Client:
         self,
         response: requests.Response,
         outfile: str,
-        content_size: Optional[int],
+        content_size: int | None,
     ) -> int:
         """Streams the response content to a local file."""
         downloaded_in_session = 0
 
-        with tqdm(
-            total=content_size,
-            unit_scale=True,
-            unit_divisor=1024,
-            unit="B",
-            disable=not self.progress,
-            leave=False,
-            position=next(self._tqdm_position),
-        ) as pbar:
-            with open(outfile, "wb") as f:
-                for chunk in response.iter_content(chunk_size=1024):
-                    if chunk:
-                        f.write(chunk)
-                        chunk_len = len(chunk)
-                        downloaded_in_session += chunk_len
-                        pbar.update(chunk_len)
+        with (
+            tqdm(
+                total=content_size,
+                unit_scale=True,
+                unit_divisor=1024,
+                unit="B",
+                disable=not self.progress,
+                leave=False,
+                position=next(self._tqdm_position),
+            ) as pbar,
+            open(outfile, "wb") as f,
+        ):
+            for chunk in response.iter_content(chunk_size=1024):
+                if chunk:
+                    f.write(chunk)
+                    chunk_len = len(chunk)
+                    downloaded_in_session += chunk_len
+                    pbar.update(chunk_len)
 
         return downloaded_in_session
 
@@ -942,7 +1148,7 @@ class Client:
         s3_client: Any,
         s3_bucket: str,
         s3_key: str,
-        content_size: Optional[int],
+        content_size: int | None,
     ) -> int:
         """
         Streams the response content directly to S3 using MultiPart Upload (MPU).
@@ -953,14 +1159,14 @@ class Client:
         current_part_buffer = io.BytesIO()
         # Initiate multipart upload
         try:
-            response = s3_client.create_multipart_upload(
+            mpu = s3_client.create_multipart_upload(
                 Bucket=s3_bucket,
                 Key=s3_key,
             )
-            upload_id = response["UploadId"]
-            logger.debug(f"Initiated S3 MultiPart Upload with ID: {upload_id}")
+            upload_id = mpu["UploadId"]
+            logger.debug("Initiated S3 MultiPart Upload with ID: %s", upload_id)
         except Exception as e:
-            raise S3InitializeError(f"S3 MultiPart Upload initiation failed: {e}")
+            raise S3InitializeError(f"S3 MultiPart Upload initiation failed: {e}") from e
 
         with tqdm(
             total=content_size,
@@ -1027,35 +1233,37 @@ class Client:
 
             except Exception as e:
                 # Abort on any failure to prevent orphaned parts
-                logger.error(f"Error during S3 stream. Aborting MPU: {upload_id}")
+                logger.error("Error during S3 stream. Aborting MPU: %s", upload_id)
                 s3_client.abort_multipart_upload(
                     Bucket=s3_bucket,
                     Key=s3_key,
                     UploadId=upload_id,
                 )
-                raise RuntimeError(f"S3 stream failed: {e}")
+                raise RuntimeError(f"S3 stream failed: {e}") from e
 
         return downloaded_in_session
 
     def _finalize_download(
         self,
         total_downloaded: int,
-        content_size: Optional[int],
+        content_size: int | None,
         start_time: float,
     ) -> None:
         """Performs final size checks and logs the download rate."""
         content_size = 0 if content_size is None else content_size
         if total_downloaded > content_size:
             logger.warning(
-                "Oops, downloaded %s byte(s), was supposed to be %s (extra %s)"
-                % (total_downloaded, content_size, total_downloaded - content_size),
+                "Oops, downloaded %s byte(s), was supposed to be %s (extra %s)",
+                total_downloaded,
+                content_size,
+                total_downloaded - content_size,
             )
 
         elapsed = time.time() - start_time
         if elapsed:
             # Use content_size for rate calculation if available, otherwise total_downloaded
             rate_size = content_size if content_size is not None else total_downloaded
-            logger.info(f"Download rate {bytes_to_string(int(rate_size / elapsed))}/s")
+            logger.info("Download rate %s/s", bytes_to_string(int(rate_size / elapsed)))
 
     def stream(
         self,
@@ -1064,11 +1272,11 @@ class Client:
         download_dir: str = ".",
         *,
         to_s3: bool = False,
-        s3_bucket: Optional[str] = None,
+        s3_bucket: str | None = None,
         s3_key_prefix: str = "",
-        s3_endpoint: Optional[str] = None,
-        s3_access_key_id: Optional[str] = None,
-        s3_secret_access_key: Optional[str] = None,
+        s3_endpoint: str | None = None,
+        s3_access_key_id: str | None = None,
+        s3_secret_access_key: str | None = None,
         s3_verify_ssl=True,
     ):
         """Streams the given URL into the specified download directory or S3 bucket.
@@ -1114,6 +1322,7 @@ class Client:
 
         start_time = time.time()
         total_downloaded = 0
+        response = None
 
         try:
             response = self.robust(self.session.get)(
@@ -1127,7 +1336,9 @@ class Client:
             logger.debug("Headers: %s", response.headers)
 
             if to_s3:
-                s3_key = os.path.join(s3_key_prefix, filename).lstrip("/")
+                assert s3_bucket is not None  # validated by init_s3_client
+                # S3 keys always use "/" as separator, whatever the local OS
+                s3_key = posixpath.join(s3_key_prefix, filename).lstrip("/")
                 total_downloaded = self._stream_to_s3(
                     response,
                     s3_client,
@@ -1157,7 +1368,8 @@ class Client:
         ):
             logger.exception("Download interrupted")
         finally:
-            response.close()
+            if response is not None:
+                response.close()
 
         self._finalize_download(total_downloaded, content_size, start_time)
 

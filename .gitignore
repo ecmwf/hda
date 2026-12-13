@@ -46,3 +46,6 @@ coverage.xml
 .pytest_cache/
 cover/
 .python-version
+
+# Editor settings
+.vscode/

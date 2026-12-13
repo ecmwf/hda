@@ -2,6 +2,7 @@
 
 import os
 import sys
+import tomllib
 
 # If extensions (or modules to document with autodoc) are in another directory,
 # add these directories to sys.path here. If the directory is relative to the
@@ -15,8 +16,10 @@ project = "WEkEO HDA API Client"
 copyright = "2026, ECMWF"
 author = "ECMWF"
 
-release = "2.40"
-version = "2.40"
+# Single source of truth for the version is pyproject.toml.
+# (tomllib needs Python >= 3.11; Read the Docs builds with 3.12.)
+with open(os.path.join(os.path.dirname(__file__), "..", "..", "pyproject.toml"), "rb") as f:
+    release = version = tomllib.load(f)["project"]["version"]
 
 # -- General configuration
 
