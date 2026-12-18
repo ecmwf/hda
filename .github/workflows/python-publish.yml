@@ -124,6 +124,9 @@ jobs:
     permissions:
       contents: read
       id-token: write
+    # Plan limitation: server-side deployment-branch rules are unavailable, so
+    # publishing is gated here (release events only, i.e. tags) and the job below
+    # refuses to publish unless the tag equals the numeric version in pyproject.
     if: ${{ github.event_name == 'release' }}
     runs-on: ubuntu-latest
     needs: [checks, build]
