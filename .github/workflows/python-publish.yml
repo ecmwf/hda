@@ -65,7 +65,32 @@ jobs:
 
       - name: Tests
         # Coverage threshold is set in pyproject.toml ([tool.coverage.report] fail_under)
+        # Live-API tests skip themselves without credentials; they run in the `live` job.
         run: uv run --locked --no-default-groups --group test --extra s3 pytest --cov
+
+  live:
+    name: Live API tests
+    # Real WEkEO credentials only ever reach a runner from the `hda` environment,
+    # which is restricted to master and release tags (org CI guidelines #82/#83).
+    needs: quality
+    if: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/')) }}
+    environment: hda
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+          python-version: "3.12"
+      - name: Live tests
+        # Fail loudly instead of silently skipping every credential-dependent test.
+        run: |
+          test -n "$HDA_USER" && test -n "$HDA_PASSWORD" || {
+            echo "::error::HDA_USER/HDA_PASSWORD missing from the hda environment; refusing to run an empty live test job"; exit 1;
+          }
+          uv run --locked --no-default-groups --group test --extra s3 pytest tests/test_hda.py
         env:
           HDA_USER: ${{ secrets.HDA_USER }}
           HDA_PASSWORD: ${{ secrets.HDA_PASSWORD }}
@@ -92,6 +117,13 @@ jobs:
 
   deploy:
     name: Publish to PyPI
+    # Publishes through PyPI trusted publishing (OIDC): no stored token.
+    # The `pypi` environment is restricted to master and release tags (guideline #83).
+    environment: pypi
+    # Required to mint the OIDC token for PyPI; keep everything else read-only.
+    permissions:
+      contents: read
+      id-token: write
     if: ${{ github.event_name == 'release' }}
     runs-on: ubuntu-latest
     needs: [checks, build]
@@ -116,5 +148,3 @@ jobs:
 
       - name: Publish
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
-        with:
-          password: ${{ secrets.PYPI_API_TOKEN }}
