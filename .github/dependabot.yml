@@ -8,3 +8,17 @@ updates:
     groups:
       actions:
         patterns: ["*"]
+  - package-ecosystem: uv
+    directory: /
+    schedule:
+      interval: monthly
+    ignore:
+      # The docutils security fix (>=0.23.1) is unreachable until sphinx
+      # ships a release that accepts it below Python 3.13 (sphinx 9.1.x
+      # pins docutils<0.23). Dev/docs-only dependency, not shipped in the
+      # hda package. Security updates honor version ranges, not
+      # update-types, so the range below is what suppresses the failing
+      # weekly jobs. Remove this rule when sphinx supports docutils>=0.23.1.
+      - dependency-name: docutils
+        update-types: ["version-update:semver-patch", "version-update:semver-minor", "version-update:semver-major"]
+        versions: [">=0.23.1"]
