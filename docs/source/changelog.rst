@@ -16,6 +16,7 @@ Version 2.41
 * ``HDA_URL``, ``HDA_USER`` and ``HDA_PASSWORD`` are now read when a ``Configuration`` is created
 * Added ``hda.__version__`` and type hints for type checkers
 * Added support for Python 3.13 and 3.14
+* Dropped support for Python 3.10, which reached end of life in October 2026
 
 Version 2.40
 ------------
